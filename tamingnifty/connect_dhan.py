@@ -27,6 +27,7 @@ from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from datetime import timedelta
 from pymongo import MongoClient
 from retry import retry
+from retry.api import retry_call
 import os
 from dotenv import (  # pip install python-dotenv
     find_dotenv,
@@ -906,15 +907,18 @@ def round_execution_price(price, tick, side):
     return float(result * Decimal(str(tick)))
 
 
-@retry(exceptions=DhanRateLimited, tries=3, delay=2, backoff=2)
-def get_depth(conn, security_id, exchange_segment, on_event=None):
-    """
-    A 429 is retried by the decorator: the same call again after 2 seconds, then
-    after 4 more, three attempts in all. Nothing else is retried here, because this
-    sits on the path to an order and a slow, repeated guess is worse than an error.
-    The pauses are deliberately not shorter: Dhan warns that further requests after
-    a 429 "may result in the user being blocked".
-    """
+def get_depth(conn, security_id, exchange_segment, on_event=None, retry_delay=2):
+    """Retry only quote429s, three attempts; callers may opt into longer waits."""
+    if (isinstance(retry_delay, bool) or not isinstance(retry_delay, (int, float))
+            or not math.isfinite(retry_delay) or retry_delay < 2):
+        raise ValueError("Depth retry delay must be at least two seconds")
+    return retry_call(
+        _get_depth, fargs=(conn, security_id, exchange_segment),
+        fkwargs=dict(on_event=on_event, retry_delay=retry_delay),
+        exceptions=DhanRateLimited, tries=3, delay=retry_delay, backoff=2)
+
+
+def _get_depth(conn, security_id, exchange_segment, on_event=None, retry_delay=2):
     global _last_depth_request
     wait = 1 - (time.monotonic() - _last_depth_request)
     if wait > 0:
@@ -927,10 +931,10 @@ def get_depth(conn, security_id, exchange_segment, on_event=None):
     try:
         check_dhan_response(response)
     except DhanRateLimited as error:
-        # The decorator pauses and calls this function again; the final failure
-        # still reaches the caller as an error.
+        # The retry library repeats only this quote, never order submission.
         execution_event(on_event, f"Quote request got HTTP 429; asking again after a short pause"
-                        f" (three attempts at most) | {error}")
+                        f" (three attempts at most; waits {retry_delay:g}s then "
+                        f"{retry_delay * 2:g}s) | {error}")
         raise
     if time.monotonic() - _last_depth_request > 3:
         raise ValueError("Depth response too old for execution")
@@ -994,9 +998,10 @@ def depth_limit(quote, side, quantity, tick, max_price=None, entry=False,
 
 def prepare_order(conn, security_id, side, quantity, exchange_segment, product_type,
                   entry_deadline=None, correlation_id=None, best_price_first=False,
-                  check_spread=True, on_event=None):
+                  check_spread=True, on_event=None, quote_retry_delay=2):
     tick = execution_tick(security_id, exchange_segment)
-    quote = get_depth(conn, security_id, exchange_segment, on_event=on_event)
+    quote = get_depth(conn, security_id, exchange_segment, on_event=on_event,
+                      retry_delay=quote_retry_delay)
     received_at = time.time() if best_price_first else None
     entry = entry_deadline is not None
     if entry and side != "BUY":
@@ -1004,6 +1009,8 @@ def prepare_order(conn, security_id, side, quantity, exchange_segment, product_t
     price, reference = depth_limit(quote, side, quantity, tick, entry=entry,
                                    check_spread=check_spread)
     policy = dict(tick=tick)
+    if quote_retry_delay != 2:
+        policy["quote_retry_delay"] = quote_retry_delay
     if not check_spread:
         policy["check_spread"] = False
     if entry:
@@ -1411,7 +1418,8 @@ def wait_for_fill(conn, order_id, tries=5, delay=1, chases=3, step=0.003,
             quote_received = None
             try:
                 quote = get_depth(conn, order["securityId"], order["exchangeSegment"],
-                                  on_event=on_event)
+                                  on_event=on_event,
+                                  retry_delay=policy.get("quote_retry_delay", 2))
                 if on_event is not None:
                     quote_received = time.monotonic()
                 snapshot["quote"] = quote

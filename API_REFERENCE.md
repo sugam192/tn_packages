@@ -336,7 +336,7 @@ price can round to zero; this function alone is not a full order validator.
 
 ### connect_dhan.get_depth
 
-`get_depth(conn, security_id, exchange_segment, on_event=None)`
+`get_depth(conn, security_id, exchange_segment, on_event=None, retry_delay=2)`
 
 Return the instrument's quote dictionary, including `depth` and circuit limits,
 from the marketfeed quote endpoint. Sleeps to space requests by at least one
@@ -345,19 +345,29 @@ Prints one `Dhan quote request at ...` line per attempt (`log_dhan_request`).
 Uses a three-second timeout, requires response `status == "success"` and rejects
 elapsed response time over three seconds.
 
-**Decorated with `@retry(exceptions=DhanRateLimited, tries=3, delay=2, backoff=2)`:**
-after an HTTP 429 the function runs again with the same arguments after 2 seconds,
-then after 4 more - three attempts in all - and the last 429 is raised to the
+Uses the `retry` library's `retry_call` around `_get_depth`, with
+`exceptions=DhanRateLimited`, three total attempts and exponential backoff2.
+Defaults wait2 then4 seconds; `retry_delay=10` opts into10 then20 seconds.
+The delay must be finite and at least2 seconds. The last429 is raised to the
 caller. The pauses are not shorter because Dhan warns that further requests after
 a 429 may get the user blocked. **Only a 429 is retried**; a bad request, an error
 status or a stale response fails at once. Each attempt's wait repeats the one-second
-spacing, so a caller can wait up to about 8 seconds in total. Entry deadlines are
+spacing. HTTP request time is additional to retry sleeps. Entry deadlines are
 enforced by the callers (`prepare_order`, `wait_for_fill`), not by this function.
 
 If `on_event` is supplied it is called once per 429 with
 `Quote request got HTTP 429; asking again after a short pause ...`, including on
 the final attempt, whose failure also reaches the caller as an error. Elapsed-time
 checking does not prove exchange-timestamp freshness.
+
+### connect_dhan._get_depth
+
+`_get_depth(conn, security_id, exchange_segment, on_event=None, retry_delay=2)`
+
+Internal single-attempt quote request used by `get_depth`; do not call it
+to bypass retries. It applies process-local spacing, logs the request,
+validates the response and reports429 events with the configured delays.
+It never submits or modifies an order.
 
 ### connect_dhan.depth_limit
 
@@ -383,7 +393,7 @@ it neither fetches a quote nor guarantees a fill.
 
 ### connect_dhan.prepare_order
 
-`prepare_order(conn, security_id, side, quantity, exchange_segment, product_type, entry_deadline=None, correlation_id=None, best_price_first=False, check_spread=True, on_event=None)`
+`prepare_order(conn, security_id, side, quantity, exchange_segment, product_type, entry_deadline=None, correlation_id=None, best_price_first=False, check_spread=True, on_event=None, quote_retry_delay=2)`
 
 **Network operation, but does not submit an order.** Read strict master tick and
 live depth, then return `{"request": body, "policy": policy}` for a LIMIT/DAY
@@ -404,6 +414,11 @@ Validation/depth/master errors propagate. Returned request contains client ID;
 do not publish it. `on_event` is passed to `get_depth`, so each HTTP 429 retry of
 the preparation quote is reported through it; the quote is still requested only
 before anything is submitted, and preparation raises if every attempt fails.
+`quote_retry_delay` passes through to `get_depth`. A nondefault value is saved
+in the existing prepared order policy so `wait_for_fill` uses the same delays
+for repricing that order. Older/default policies retain2/4-second waits.
+The15-second cap starts after the initial quote; a caller needing longer
+quote retries must provide an initial deadline that can accommodate them.
 
 ### connect_dhan.submit_prepared_order
 
