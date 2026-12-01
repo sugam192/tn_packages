@@ -1132,6 +1132,98 @@ def test_slow_repricing_still_cancels_expired_buy_without_modification():
     cancel.assert_called_once()
 
 
+def test_five_quote_attempts_wait_ten_twenty_forty_eighty_seconds():
+    conn = {"client_id": "test", "access_token": "test"}
+    for final in (200, 429):
+        events = []
+        with patch.object(dhan, "_last_depth_request", 0), \
+                patch.object(dhan.time, "monotonic", side_effect=range(1000, 1100)), \
+                patch.object(dhan.time, "sleep") as sleep, \
+                patch.object(dhan.requests, "post",
+                             side_effect=[quote_reply(code) for code in [429] * 4 + [final]]) as post:
+            if final == 200:
+                assert dhan.get_depth(conn, "101", "NSE_FNO", events.append,
+                                      retry_delay=10, retry_tries=5) == quote()
+            else:
+                raises(dhan.DhanRateLimited, dhan.get_depth, conn, "101", "NSE_FNO",
+                       events.append, retry_delay=10, retry_tries=5)
+        assert post.call_count == 5
+        assert [call.args[0] for call in sleep.call_args_list] == [10, 20, 40, 80]
+        assert all("5 attempts" in event and "40s then 80s" in event for event in events)
+    for invalid in (0, -1, True, 2.5):
+        raises(ValueError, dhan.get_depth, conn, "101", "NSE_FNO", retry_tries=invalid)
+
+
+def test_entry_without_deadline_keeps_entry_checks_and_price_cap():
+    with patch.object(dhan, "execution_tick", return_value=0.05), \
+            patch.object(dhan, "get_depth", return_value=quote()) as depth:
+        plan = dhan.prepare_order({"client_id": "test"}, "101", "BUY", 65, "NSE_FNO", "MARGIN",
+                                  entry_without_deadline=True,
+                                  quote_retry_delay=10, quote_retry_tries=5)
+        assert plan["policy"]["entry_without_deadline"]
+        assert "deadline" not in plan["policy"]
+        assert plan["policy"]["max_price"] == 101.25
+        assert plan["policy"]["quote_retry_tries"] == 5
+        assert depth.call_args.kwargs["retry_tries"] == 5
+        raises(ValueError, dhan.prepare_order, {}, "101", "BUY", 66, "NSE_FNO", "MARGIN",
+               entry_without_deadline=True)
+        raises(ValueError, dhan.prepare_order, {}, "101", "SELL", 65, "NSE_FNO", "MARGIN",
+               entry_without_deadline=True)
+        raises(ValueError, dhan.prepare_order, {}, "101", "BUY", 65, "NSE_FNO", "MARGIN",
+               entry_deadline=9999, entry_without_deadline=True)
+    with patch.object(dhan.time, "time", return_value=10**10), \
+            patch.object(dhan.requests, "post", return_value=quote_reply(200)) as post:
+        dhan.submit_prepared_order({"client_id": "test", "access_token": "test"}, plan)
+        post.assert_called_once()
+
+
+def test_until_terminal_survives_slow_quotes_and_partial_fills_on_same_order():
+    plan = prepared()
+    plan["policy"].update(entry_without_deadline=True, max_price=101.25,
+                          quote_retry_delay=10, quote_retry_tries=5)
+    clock = {"now": 0}
+    def depth(*args, **kwargs):
+        assert kwargs["retry_tries"] == 5 and kwargs["retry_delay"] == 10
+        clock["now"] += 150
+        return quote()
+    with patch.object(dhan, "get_order", side_effect=[
+            order(price=99), order(price=99), order("PART_TRADED", 30, price=100),
+            order("PART_TRADED", 30, price=100), order("TRADED", 65)]), \
+            patch.object(dhan, "get_depth", side_effect=depth), \
+            patch.object(dhan.time, "monotonic", side_effect=lambda: clock["now"]), \
+            patch.object(dhan.time, "sleep"), \
+            patch.object(dhan, "modify_order") as modify, \
+            patch.object(dhan, "cancel_order") as cancel, \
+            patch.object(dhan, "warn_order_never_filled") as warn:
+        result = dhan.wait_for_fill({}, "123", prepared=plan, until_terminal=True)
+    assert result["orderStatus"] == "TRADED" and clock["now"] == 300
+    assert modify.call_count == 2
+    for call in modify.call_args_list:
+        assert call.args[1] == "123" and call.args[3] == 65 and call.args[4] <= 101.25
+    cancel.assert_not_called()
+    warn.assert_not_called()
+
+
+def test_uncapped_entry_still_cancels_invalid_depth_and_surfaces_quote_failure():
+    plan = prepared()
+    plan["policy"].update(entry_without_deadline=True, max_price=100)
+    with patch.object(dhan, "get_order", side_effect=[
+            order(), order("PART_TRADED", 30), order("CANCELLED", 30)]), \
+            patch.object(dhan, "get_depth", return_value=quote()), \
+            patch.object(dhan, "cancel_order") as cancel, \
+            patch.object(dhan, "modify_order") as modify:
+        result = dhan.wait_for_fill({}, "123", prepared=plan, until_terminal=True)
+    assert result["orderStatus"] == "CANCELLED" and result["filledQty"] == 30
+    cancel.assert_called_once()
+    modify.assert_not_called()
+    with patch.object(dhan, "get_order", return_value=order()), \
+            patch.object(dhan, "get_depth", side_effect=dhan.DhanRateLimited("HTTP 429")), \
+            patch.object(dhan, "modify_order") as modify:
+        raises(dhan.DhanRateLimited, dhan.wait_for_fill, {}, "123", prepared=plan,
+               until_terminal=True)
+    modify.assert_not_called()
+
+
 def test_every_dhan_request_prints_a_millisecond_timestamp_for_later_correlation():
     conn = {"client_id": "test", "access_token": "test"}
     ltp = Mock(status_code=200)

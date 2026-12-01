@@ -907,18 +907,22 @@ def round_execution_price(price, tick, side):
     return float(result * Decimal(str(tick)))
 
 
-def get_depth(conn, security_id, exchange_segment, on_event=None, retry_delay=2):
-    """Retry only quote429s, three attempts; callers may opt into longer waits."""
+def get_depth(conn, security_id, exchange_segment, on_event=None, retry_delay=2,
+              retry_tries=3):
+    """Retry only quote429s; callers may opt into longer waits/more attempts."""
     if (isinstance(retry_delay, bool) or not isinstance(retry_delay, (int, float))
             or not math.isfinite(retry_delay) or retry_delay < 2):
         raise ValueError("Depth retry delay must be at least two seconds")
+    if isinstance(retry_tries, bool) or not isinstance(retry_tries, int) or retry_tries < 1:
+        raise ValueError("Depth retry attempts must be a positive integer")
     return retry_call(
         _get_depth, fargs=(conn, security_id, exchange_segment),
-        fkwargs=dict(on_event=on_event, retry_delay=retry_delay),
-        exceptions=DhanRateLimited, tries=3, delay=retry_delay, backoff=2)
+        fkwargs=dict(on_event=on_event, retry_delay=retry_delay, retry_tries=retry_tries),
+        exceptions=DhanRateLimited, tries=retry_tries, delay=retry_delay, backoff=2)
 
 
-def _get_depth(conn, security_id, exchange_segment, on_event=None, retry_delay=2):
+def _get_depth(conn, security_id, exchange_segment, on_event=None, retry_delay=2,
+               retry_tries=3):
     global _last_depth_request
     wait = 1 - (time.monotonic() - _last_depth_request)
     if wait > 0:
@@ -932,9 +936,12 @@ def _get_depth(conn, security_id, exchange_segment, on_event=None, retry_delay=2
         check_dhan_response(response)
     except DhanRateLimited as error:
         # The retry library repeats only this quote, never order submission.
+        waits = []
+        for attempt in range(retry_tries - 1):
+            waits.append(f"{retry_delay * 2 ** attempt:g}s")
         execution_event(on_event, f"Quote request got HTTP 429; asking again after a short pause"
-                        f" (three attempts at most; waits {retry_delay:g}s then "
-                        f"{retry_delay * 2:g}s) | {error}")
+                        f" ({retry_tries} attempts at most; waits "
+                        f"{' then '.join(waits) or 'none'}) | {error}")
         raise
     if time.monotonic() - _last_depth_request > 3:
         raise ValueError("Depth response too old for execution")
@@ -998,27 +1005,37 @@ def depth_limit(quote, side, quantity, tick, max_price=None, entry=False,
 
 def prepare_order(conn, security_id, side, quantity, exchange_segment, product_type,
                   entry_deadline=None, correlation_id=None, best_price_first=False,
-                  check_spread=True, on_event=None, quote_retry_delay=2):
-    tick = execution_tick(security_id, exchange_segment)
-    quote = get_depth(conn, security_id, exchange_segment, on_event=on_event,
-                      retry_delay=quote_retry_delay)
-    received_at = time.time() if best_price_first else None
-    entry = entry_deadline is not None
+                  check_spread=True, on_event=None, quote_retry_delay=2,
+                  quote_retry_tries=3, entry_without_deadline=False):
+    if not isinstance(entry_without_deadline, bool):
+        raise ValueError("Entry without deadline must be a boolean")
+    if entry_without_deadline and entry_deadline is not None:
+        raise ValueError("Choose either an entry deadline or entry without deadline")
+    entry = entry_deadline is not None or entry_without_deadline
     if entry and side != "BUY":
         raise ValueError("Entry policy is for a long BUY only")
+    tick = execution_tick(security_id, exchange_segment)
+    quote = get_depth(conn, security_id, exchange_segment, on_event=on_event,
+                      retry_delay=quote_retry_delay, retry_tries=quote_retry_tries)
+    received_at = time.time() if best_price_first else None
     price, reference = depth_limit(quote, side, quantity, tick, entry=entry,
                                    check_spread=check_spread)
     policy = dict(tick=tick)
     if quote_retry_delay != 2:
         policy["quote_retry_delay"] = quote_retry_delay
+    if quote_retry_tries != 3:
+        policy["quote_retry_tries"] = quote_retry_tries
     if not check_spread:
         policy["check_spread"] = False
     if entry:
-        if not math.isfinite(float(entry_deadline)) or float(entry_deadline) <= time.time():
-            raise ValueError("Invalid or expired entry deadline")
-        policy.update(deadline=min(float(entry_deadline), time.time() + 15),
-                      max_price=round_execution_price(
-                          Decimal(str(reference)) * Decimal("1.01"), tick, "SELL"))
+        if entry_without_deadline:
+            policy["entry_without_deadline"] = True
+        else:
+            if not math.isfinite(float(entry_deadline)) or float(entry_deadline) <= time.time():
+                raise ValueError("Invalid or expired entry deadline")
+            policy["deadline"] = min(float(entry_deadline), time.time() + 15)
+        policy["max_price"] = round_execution_price(
+            Decimal(str(reference)) * Decimal("1.01"), tick, "SELL")
         price, _ = depth_limit(quote, side, quantity, tick, policy["max_price"], entry=True,
                                check_spread=check_spread)
     if best_price_first:
@@ -1334,8 +1351,9 @@ def execution_event(on_event, message, on_alert=None):
 
 def wait_for_fill(conn, order_id, tries=5, delay=1, chases=3, step=0.003,
                   slack_channel=None, prepared=None, audit_collection=None, audit_id=None,
-                  on_event=None, on_alert=None, notification_state=None):
-    """Monitor/reprice the same order for ten seconds; never replace it.
+                  on_event=None, on_alert=None, notification_state=None,
+                  until_terminal=False):
+    """Monitor/reprice the same order; default ten-second pass, never replace it.
 
     Legacy arguments remain accepted for callers, but execution cadence is now two
     seconds and depth cushion is 0.1%. An explicit long-entry policy cancels at its
@@ -1347,9 +1365,12 @@ def wait_for_fill(conn, order_id, tries=5, delay=1, chases=3, step=0.003,
               flush=True)
     if (audit_collection is None) != (audit_id is None):
         raise ValueError("Execution audit needs both a collection and an order key")
+    if not isinstance(until_terminal, bool):
+        raise ValueError("Until terminal must be a boolean")
     order = checked_order(conn, order_id)
     expected = prepared["request"].copy() if prepared is not None else order.copy()
     policy = prepared["policy"] if prepared is not None else {}
+    entry = policy.get("deadline") is not None or policy.get("entry_without_deadline", False)
     for field in ("quantity", "transactionType", "securityId", "exchangeSegment"):
         if str(order.get(field)) != str(expected.get(field)):
             raise ValueError("Unexpected broker order " + field)
@@ -1399,7 +1420,7 @@ def wait_for_fill(conn, order_id, tries=5, delay=1, chases=3, step=0.003,
             cancel_sent = True
             execution_event(on_event, f"Cancellation request returned | ID {order_id}"
                             " | awaiting broker confirmation", on_alert)
-        if time.monotonic() >= until:
+        if not until_terminal and time.monotonic() >= until:
             execution_event(on_event, f"Monitoring pass ended without a terminal result | ID {order_id}"
                             " | order may still be working; same-order recovery required")
             warn_order_never_filled(order, slack_channel)
@@ -1419,7 +1440,8 @@ def wait_for_fill(conn, order_id, tries=5, delay=1, chases=3, step=0.003,
             try:
                 quote = get_depth(conn, order["securityId"], order["exchangeSegment"],
                                   on_event=on_event,
-                                  retry_delay=policy.get("quote_retry_delay", 2))
+                                  retry_delay=policy.get("quote_retry_delay", 2),
+                                  retry_tries=policy.get("quote_retry_tries", 3))
                 if on_event is not None:
                     quote_received = time.monotonic()
                 snapshot["quote"] = quote
@@ -1427,14 +1449,14 @@ def wait_for_fill(conn, order_id, tries=5, delay=1, chases=3, step=0.003,
                     snapshot["received_at"] = time.time()
                 price, reference = depth_limit(quote, order["transactionType"], remaining, tick,
                                        policy.get("max_price"),
-                                       entry=policy.get("deadline") is not None,
+                                       entry=entry,
                                        check_spread=policy.get("check_spread", True))
             except ValueError as error:
                 execution_event(on_event, f"Repricing quote/pricing invalid | ID {order_id}"
                                 f" | no modification sent | {error}", on_alert)
                 snapshot["error"] = str(error)
                 save_execution_quote(audit_collection, audit_id, snapshot)
-                if policy.get("deadline") is None:
+                if not entry:
                     raise
                 print(f"Entry {order_id} cancelled: {error}", flush=True)
                 execution_event(on_event, f"Requesting entry cancellation | ID {order_id}"

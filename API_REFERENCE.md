@@ -336,7 +336,7 @@ price can round to zero; this function alone is not a full order validator.
 
 ### connect_dhan.get_depth
 
-`get_depth(conn, security_id, exchange_segment, on_event=None, retry_delay=2)`
+`get_depth(conn, security_id, exchange_segment, on_event=None, retry_delay=2, retry_tries=3)`
 
 Return the instrument's quote dictionary, including `depth` and circuit limits,
 from the marketfeed quote endpoint. Sleeps to space requests by at least one
@@ -346,9 +346,11 @@ Uses a three-second timeout, requires response `status == "success"` and rejects
 elapsed response time over three seconds.
 
 Uses the `retry` library's `retry_call` around `_get_depth`, with
-`exceptions=DhanRateLimited`, three total attempts and exponential backoff2.
-Defaults wait2 then4 seconds; `retry_delay=10` opts into10 then20 seconds.
-The delay must be finite and at least2 seconds. The last429 is raised to the
+`exceptions=DhanRateLimited` and exponential backoff2.
+Defaults are three total attempts waiting2 then4 seconds.
+`retry_delay=10, retry_tries=5` opts into five attempts waiting10/20/40/80 seconds.
+The attempt count must be a positive integer (not bool); the delay must be
+finite and at least2 seconds. The last429 is raised to the
 caller. The pauses are not shorter because Dhan warns that further requests after
 a 429 may get the user blocked. **Only a 429 is retried**; a bad request, an error
 status or a stale response fails at once. Each attempt's wait repeats the one-second
@@ -362,7 +364,7 @@ checking does not prove exchange-timestamp freshness.
 
 ### connect_dhan._get_depth
 
-`_get_depth(conn, security_id, exchange_segment, on_event=None, retry_delay=2)`
+`_get_depth(conn, security_id, exchange_segment, on_event=None, retry_delay=2, retry_tries=3)`
 
 Internal single-attempt quote request used by `get_depth`; do not call it
 to bypass retries. It applies process-local spacing, logs the request,
@@ -393,7 +395,7 @@ it neither fetches a quote nor guarantees a fill.
 
 ### connect_dhan.prepare_order
 
-`prepare_order(conn, security_id, side, quantity, exchange_segment, product_type, entry_deadline=None, correlation_id=None, best_price_first=False, check_spread=True, on_event=None, quote_retry_delay=2)`
+`prepare_order(conn, security_id, side, quantity, exchange_segment, product_type, entry_deadline=None, correlation_id=None, best_price_first=False, check_spread=True, on_event=None, quote_retry_delay=2, quote_retry_tries=3, entry_without_deadline=False)`
 
 **Network operation, but does not submit an order.** Read strict master tick and
 live depth, then return `{"request": body, "policy": policy}` for a LIMIT/DAY
@@ -403,6 +405,10 @@ No lot-multiple, freeze-quantity, funds or portfolio-risk checks are added.
 Supplying `entry_deadline` activates long-BUY-only entry checks. Deadline is
 finite future Unix seconds, capped at 15 seconds from preparation; policy adds
 a tick-rounded upper price cap 1% above the original depth reference.
+Alternatively, `entry_without_deadline=True` retains all long-BUY entry checks
+and that price cap without a preparation/submission/cancellation deadline;
+the flag is persisted in policy. It must be boolean and cannot be combined
+with `entry_deadline`. Default callers keep their existing behavior.
 `correlation_id` is copied into the request when supplied; no uniqueness check
 is made. `best_price_first=True` starts at best opposite-side price and adds
 `initial_quote` with receipt time, quote, remaining quantity, reference and
@@ -414,9 +420,10 @@ Validation/depth/master errors propagate. Returned request contains client ID;
 do not publish it. `on_event` is passed to `get_depth`, so each HTTP 429 retry of
 the preparation quote is reported through it; the quote is still requested only
 before anything is submitted, and preparation raises if every attempt fails.
-`quote_retry_delay` passes through to `get_depth`. A nondefault value is saved
-in the existing prepared order policy so `wait_for_fill` uses the same delays
-for repricing that order. Older/default policies retain2/4-second waits.
+`quote_retry_delay` and `quote_retry_tries` pass through to `get_depth`.
+Nondefault values are saved in the existing prepared order policy so
+`wait_for_fill` uses the same retry settings for repricing that order.
+Older/default policies retain three attempts with2/4-second waits.
 The15-second cap starts after the initial quote; a caller needing longer
 quote retries must provide an initial deadline that can accommodate them.
 
@@ -576,7 +583,7 @@ orders or mutate the broker policy.
 
 ### connect_dhan.wait_for_fill
 
-`wait_for_fill(conn, order_id, tries=5, delay=1, chases=3, step=0.003, slack_channel=None, prepared=None, audit_collection=None, audit_id=None, on_event=None, on_alert=None, notification_state=None)`
+`wait_for_fill(conn, order_id, tries=5, delay=1, chases=3, step=0.003, slack_channel=None, prepared=None, audit_collection=None, audit_id=None, on_event=None, on_alert=None, notification_state=None, until_terminal=False)`
 
 **Live monitoring/repricing operation.** Return a validated broker order
 dictionary, terminal **or nonterminal**. Checks identity against
@@ -585,12 +592,18 @@ The legacy `tries`, `delay`, `chases`, `step` parameters are accepted but ignore
 nondefault values only print a warning. Monitoring uses a roughly ten-second
 monotonic budget and two-second sleeps, plus request/notification time, not
 a strict wall-clock timeout.
+`until_terminal=True` (boolean) removes only that monitoring-pass budget:
+keep monitoring/repricing the same order until a broker terminal status or
+an error. It does not remove a persisted entry deadline, validation, price caps
+or cancellation on invalid long-entry depth. The external worker timeout
+still applies; interruption can leave an order live and requires reconciliation.
 
 Reprices the same PENDING/PART_TRADED order from depth, using remaining quantity
 for pricing but whole quantity for modification. Never submits a replacement.
 Prepared best-price-first policy waits up to three seconds initially. Prepared
 long-entry deadline triggers cancellation; depth-pricing `ValueError` also
-cancels such entries. Without that policy, pricing errors propagate and generic
+cancels entries, including `entry_without_deadline` entries. Without an entry
+policy, pricing errors propagate and generic
 BUY orders are **not** automatically cancelled (they may close shorts).
 
 Optional audit collection and ID must be supplied together; snapshots are
